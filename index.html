@@ -117,6 +117,18 @@ select:focus, input:focus{outline:none;border-color:var(--amber);}
 #geo-status .bar{height:3px;background:var(--panel-2);border-radius:2px;margin-top:6px;overflow:hidden;}
 #geo-status .fill{height:100%;background:var(--amber);width:0%;transition:width .3s;}
 
+.radius-row{display:flex;align-items:center;gap:8px;margin-top:8px;}
+.radius-row input{flex:1;}
+.radius-unit{font-family:'IBM Plex Mono',monospace;font-size:12px;color:var(--text-dim);}
+#radius-status{font-size:11px;color:var(--text-dim);margin-top:6px;line-height:1.5;}
+#radius-status b{color:var(--amber);}
+.radius-label{
+  background:var(--panel);border:1px solid var(--amber);border-radius:6px;
+  padding:3px 8px;font-size:11px;font-family:'Inter',sans-serif;color:var(--text);
+  white-space:nowrap;box-shadow:0 4px 12px rgba(0,0,0,.3);
+}
+.radius-label::before{display:none;}
+
 #unplaced-box{display:none;padding:12px 20px;border-top:1px solid var(--line);background:rgba(229,83,61,.08);}
 .unplaced-head{font-size:11px;font-family:'IBM Plex Mono',monospace;color:#E5533D;font-weight:600;margin-bottom:6px;}
 .unplaced-item{
@@ -274,6 +286,24 @@ select:focus, input:focus{outline:none;border-color:var(--amber);}
         <select id="commercial-select">
           <option value="">Tous les commerciaux</option>
         </select>
+      </div>
+
+      <div class="block">
+        <h2>Recherche par rayon</h2>
+        <input type="text" id="radius-place" placeholder="Ville, ou coordonnées (lat, lng)…">
+        <div class="radius-row">
+          <input type="number" id="radius-km" placeholder="Rayon" min="1" step="1" value="50">
+          <span class="radius-unit">km</span>
+        </div>
+        <div class="action-btn" id="btn-radius-search" style="margin-top:8px;">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          Rechercher
+        </div>
+        <div class="action-btn" id="btn-radius-clear" style="display:none;">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          Effacer le cercle
+        </div>
+        <div id="radius-status"></div>
       </div>
 
       <div class="block">
@@ -1243,6 +1273,129 @@ function drawExportLegendOnCanvas(ctx, x0, y0, groupsPresent, typesPresent, pros
   });
 }
 
+/* ================= RECHERCHE PAR RAYON =================
+   Saisie d'une ville OU de coordonnées GPS, plus une distance : trace un cercle
+   centré sur ce point et recentre la carte dessus. Le cercle est purement visuel
+   et ne modifie aucun filtre. */
+let radiusCircle = null, radiusCenterMarker = null, radiusState = null;
+
+// Accepte "45.76, 4.83", "45.76 4.83", "45,76 ; 4,83" → [lat, lng], sinon null.
+function parseLatLngInput(text){
+  if(!text) return null;
+  const s = String(text).trim();
+  // Deux nombres décimaux séparés par une virgule, un point-virgule ou un espace.
+  // "45,76 4,83" : décimales à la française séparées par un espace
+  let m = s.match(/^(-?\d{1,3},\d+)\s+(-?\d{1,3},\d+)$/);
+  // "45.76, 4.83" / "45,76 ; 4,83" : séparateur virgule ou point-virgule
+  if(!m) m = s.match(/^(-?\d{1,3}(?:[.,]\d+)?)\s*[;,]\s*(-?\d{1,3}(?:[.,]\d+)?)$/);
+  // "45.76 4.83" : décimales à l'anglaise séparées par un espace
+  if(!m) m = s.match(/^(-?\d{1,3}(?:[.]\d+)?)\s+(-?\d{1,3}(?:[.]\d+)?)$/);
+  if(!m) return null;
+  const lat = parseFloat(m[1].replace(',', '.'));
+  const lng = parseFloat(m[2].replace(',', '.'));
+  if(isNaN(lat) || isNaN(lng)) return null;
+  if(lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+  return [lat, lng];
+}
+
+// Recherche d'un lieu : commune d'abord, puis adresse plus large en repli.
+async function geocodeFreeText(query){
+  const tryUrl = async (url)=>{
+    try{
+      const res = await fetch(url);
+      const j = await res.json();
+      if(j.features && j.features.length){
+        const f = j.features[0];
+        const [lng, lat] = f.geometry.coordinates;
+        return {lat, lng, label: (f.properties && (f.properties.label || f.properties.city)) || query};
+      }
+    }catch(e){}
+    return null;
+  };
+  const q = encodeURIComponent(query);
+  return (await tryUrl('https://api-adresse.data.gouv.fr/search/?q='+q+'&limit=1&type=municipality'))
+      || (await tryUrl('https://api-adresse.data.gouv.fr/search/?q='+q+'&limit=1'));
+}
+
+function clearRadius(){
+  if(radiusCircle){ map.removeLayer(radiusCircle); radiusCircle = null; }
+  if(radiusCenterMarker){ map.removeLayer(radiusCenterMarker); radiusCenterMarker = null; }
+  radiusState = null;
+  document.getElementById('radius-status').innerHTML = "";
+  document.getElementById('btn-radius-clear').style.display = "none";
+}
+
+function drawRadius(lat, lng, km, label){
+  if(radiusCircle) map.removeLayer(radiusCircle);
+  if(radiusCenterMarker) map.removeLayer(radiusCenterMarker);
+
+  const center = L.latLng(lat, lng);
+  radiusCircle = L.circle(center, {
+    radius: km * 1000,
+    color: '#F2A93B', weight: 2, opacity: 0.9,
+    fillColor: '#F2A93B', fillOpacity: 0.10,
+    interactive: false
+  }).addTo(map);
+
+  radiusCenterMarker = L.marker(center, {
+    icon: L.divIcon({
+      html: `<svg width="18" height="18" viewBox="0 0 18 18" xmlns="http://www.w3.org/2000/svg">
+               <circle cx="9" cy="9" r="7" fill="none" stroke="#F2A93B" stroke-width="2"/>
+               <circle cx="9" cy="9" r="2" fill="#F2A93B"/>
+             </svg>`,
+      className: '', iconSize:[18,18], iconAnchor:[9,9]
+    }),
+    interactive: false
+  }).addTo(map);
+  radiusCenterMarker.bindTooltip(`${label} — rayon ${km} km`, {
+    className:'radius-label', direction:'top', offset:[0,-12], permanent:true, opacity:1
+  });
+
+  radiusState = {lat, lng, km, label};
+  map.fitBounds(radiusCircle.getBounds().pad(0.15));
+  document.getElementById('btn-radius-clear').style.display = "flex";
+}
+
+document.getElementById('btn-radius-search').onclick = async ()=>{
+  const statusEl = document.getElementById('radius-status');
+  const place = document.getElementById('radius-place').value.trim();
+  const km = parseFloat(String(document.getElementById('radius-km').value).replace(',', '.'));
+
+  if(!place){ statusEl.textContent = "Indiquez une ville ou des coordonnées."; return; }
+  if(!km || km <= 0){ statusEl.textContent = "Indiquez un rayon en kilomètres."; return; }
+
+  const coords = parseLatLngInput(place);
+  if(coords){
+    const [lat, lng] = coords;
+    // La carte ne couvre que la France métropolitaine : on prévient si le point tombe hors cadre
+    // (souvent un lat/lng inversé, ou une saisie incomplète comme "45,76").
+    if(lat < 41 || lat > 52 || lng < -6 || lng > 10){
+      statusEl.innerHTML = "Ces coordonnées sont hors de France métropolitaine — vérifiez l'ordre (latitude, longitude).";
+      return;
+    }
+    drawRadius(lat, lng, km, `${lat.toFixed(4)}, ${lng.toFixed(4)}`);
+    statusEl.innerHTML = `Cercle de <b>${km} km</b> autour des coordonnées saisies.`;
+    return;
+  }
+
+  statusEl.textContent = "Recherche du lieu…";
+  const found = await geocodeFreeText(place);
+  if(!found){
+    statusEl.textContent = "Lieu introuvable — vérifiez l'orthographe, ou saisissez des coordonnées (lat, lng).";
+    return;
+  }
+  drawRadius(found.lat, found.lng, km, found.label);
+  statusEl.innerHTML = `Cercle de <b>${km} km</b> autour de <b>${found.label}</b>.`;
+};
+
+document.getElementById('btn-radius-clear').onclick = ()=> clearRadius();
+document.getElementById('radius-place').addEventListener('keydown', e=>{
+  if(e.key === 'Enter') document.getElementById('btn-radius-search').click();
+});
+document.getElementById('radius-km').addEventListener('keydown', e=>{
+  if(e.key === 'Enter') document.getElementById('btn-radius-search').click();
+});
+
 document.getElementById('btn-reset-pos').onclick = async (e)=>{
   const btn = e.currentTarget;
   const original = btn.innerHTML;
@@ -1273,6 +1426,26 @@ document.getElementById('btn-export').onclick = async ()=>{
     const project = computeFranceProjection(W, H, PAD);
     drawFranceOnCanvas(ctx, project);
     drawDepartementsOnCanvas(ctx, project);
+
+    // Cercle de recherche par rayon, s'il est actif à l'écran
+    if(radiusState){
+      const [cx, cy] = project(radiusState.lng, radiusState.lat);
+      // Rayon converti en pixels via un point situé plein est du centre
+      const east = L.latLng(radiusState.lat, radiusState.lng).toBounds(radiusState.km * 2000).getEast();
+      const [ex] = project(east, radiusState.lat);
+      const rPx = Math.abs(ex - cx);
+      ctx.beginPath();
+      ctx.arc(cx, cy, rPx, 0, Math.PI*2);
+      ctx.fillStyle = 'rgba(242,169,59,0.10)';
+      ctx.fill();
+      ctx.strokeStyle = '#F2A93B';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, 4, 0, Math.PI*2);
+      ctx.fillStyle = '#F2A93B';
+      ctx.fill();
+    }
 
     const visible = ALL.filter(d=> passesFilters(d) && markersByKey[d.projet] && markersByKey[d.projet].latlng);
 
