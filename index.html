@@ -872,11 +872,25 @@ async function setCache(key, val){
 async function saveOverride(projet, lat, lng){
   await setCache('override:'+projet, {lat,lng});
 }
+// Mots d'enseigne à retirer avant d'interroger l'API des communes.
+// Important : on n'utilise PAS \b, car en JavaScript les lettres accentuées ne comptent
+// pas comme caractères de mot — "Intermarché" ne serait alors jamais retiré (contrairement
+// à "INTERMARCHE"), et la recherche échouerait.
+const ENSEIGNE_WORDS = /(^|[\s\-_/])(intermarch[eé]s?|netto|bricomarch[eé]|brico|roady|poivre\s+rouge|super|hyper|express|contact|sas|sarl|scea|aquila)(?=[\s\-_/]|$)/gi;
+
 function cleanGeoQuery(name){
-  let q = name.replace(/\(.*?\)/g,'');
-  q = q.replace(/\b(INTERMARCHE|Intermarch[eé]|NETTO|Netto|BRICOMARCHE|Bricomarch[eé]|SUPER|HYPER|Super|Hyper|Aquila)\b/gi,'');
-  q = q.replace(/\s{2,}/g,' ').trim();
-  return q || name;
+  let q = String(name).replace(/\(.*?\)/g, ' ');   // retire (13015), (SAS SOL)…
+  let prev;
+  do { prev = q; q = q.replace(ENSEIGNE_WORDS, '$1'); } while(q !== prev); // enseignes accolées
+  q = q.replace(/\s{2,}/g, ' ').replace(/^[\s\-_/]+|[\s\-_/]+$/g, '').trim();
+  return q || String(name);
+}
+
+// Un code postal entre parenthèses (ex. "Intermarché Cussac (87150)") lève les homonymies :
+// on le réinjecte dans la requête quand il est présent.
+function extractPostcode(name){
+  const m = String(name).match(/\b(\d{5})\b/);
+  return m ? m[1] : null;
 }
 function geoQueryFor(d){
   // La table GEO_OVERRIDES sert à désambiguïser certaines communes homonymes,
@@ -884,21 +898,36 @@ function geoQueryFor(d){
   // sociale entre parenthèses). On nettoie donc systématiquement la requête,
   // sinon l'API des communes ne trouve rien (ex. "Saint-Jean-d'Angély (SAS SOL)").
   const base = GEO_OVERRIDES[d.projet] || d.projet;
-  return cleanGeoQuery(base);
+  const ville = cleanGeoQuery(base);
+  const cp = extractPostcode(d.projet) || extractPostcode(base);
+  return cp ? (ville + ' ' + cp) : ville;
 }
 async function geocodeCommune(query){
   if(!query) return null;
-  try{
-    const res = await fetch('https://api-adresse.data.gouv.fr/search/?q='+encodeURIComponent(query)+'&limit=1&type=municipality');
-    const j = await res.json();
-    if(j.features && j.features.length){
-      const [lng,lat] = j.features[0].geometry.coordinates;
-      return {lat,lng};
-    }
-  }catch(e){}
+  // 1) recherche de commune ; 2) repli en recherche libre (adresse) si rien ne sort ;
+  // 3) repli sans le code postal, au cas où celui-ci serait erroné dans le fichier.
+  const base = 'https://api-adresse.data.gouv.fr/search/?q=';
+  const cpMatch = String(query).match(/\s(\d{5})$/);
+  const sansCp = cpMatch ? String(query).replace(/\s\d{5}$/, '').trim() : null;
+  const attempts = [
+    base + encodeURIComponent(query) + '&limit=1&type=municipality',
+    base + encodeURIComponent(query) + '&limit=1',
+  ];
+  if(sansCp){
+    attempts.push(base + encodeURIComponent(sansCp) + '&limit=1&type=municipality');
+  }
+  for(const url of attempts){
+    try{
+      const res = await fetch(url);
+      const j = await res.json();
+      if(j.features && j.features.length){
+        const [lng,lat] = j.features[0].geometry.coordinates;
+        return {lat,lng};
+      }
+    }catch(e){}
+  }
   return null;
 }
-
 async function geocodeAll(onProgress){
   const total = ALL.length;
   let done = 0;
