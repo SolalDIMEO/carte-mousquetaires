@@ -154,6 +154,26 @@ input::placeholder{color:var(--text-dim);}
 .leaflet-container{background:transparent;font-family:'Inter',sans-serif;}
 .france-shape{fill:var(--land);stroke:var(--land-line);stroke-width:1;}
 
+/* ---------- Fond de carte : bascule Plan / Satellite ---------- */
+.basemap-toggle{
+  display:flex;gap:2px;padding:3px;margin:0 16px 8px 0 !important;
+  background:var(--panel);border:1px solid var(--line);border-radius:9px;
+  box-shadow:0 8px 24px rgba(0,0,0,.35);
+}
+.basemap-toggle button{
+  display:flex;align-items:center;gap:6px;padding:7px 12px;border:none;border-radius:7px;
+  background:transparent;color:var(--text-dim);cursor:pointer;
+  font-family:'Inter',sans-serif;font-size:12px;font-weight:600;transition:.15s;
+}
+.basemap-toggle button:hover{color:var(--text);}
+.basemap-toggle button.active{background:rgba(242,169,59,0.14);color:var(--amber);}
+.basemap-toggle svg{flex-shrink:0;}
+/* En vue satellite : pas d'aplat beige, seul le contour de la France reste en trait clair,
+   et les symboles reçoivent un léger halo blanc pour rester lisibles sur l'imagerie. */
+#map-wrap.sat{background:var(--ink);}
+#map-wrap.sat .france-shape{fill-opacity:0;stroke:rgba(255,255,255,.7);stroke-width:1.2;}
+#map-wrap.sat .leaflet-marker-icon svg{filter:drop-shadow(0 0 1.5px rgba(255,255,255,.85));}
+
 #topbar{
   position:absolute;top:16px;left:16px;right:16px;z-index:15;
   display:flex;justify-content:space-between;align-items:flex-start;pointer-events:none;
@@ -471,6 +491,75 @@ map.fitBounds(FR_BOUNDS);
 map.setMaxBounds(FR_BOUNDS.pad(0.6));
 
 L.control.attribution({prefix:false}).addAttribution('Contours France : IGN / data.gouv.fr').addTo(map);
+
+/* ================= FOND DE CARTE : plan stylisé ou vue satellite =================
+   Le plan (silhouette beige sur fond bleu) reste la vue par défaut. La vue satellite
+   ajoute les photographies aériennes de l'IGN (Géoplateforme, licence ouverte, sans clé)
+   sous les départements et les points, et autorise un zoom plus poussé (jusqu'à 19) pour
+   voir toitures et parkings. Le choix est mémorisé dans le navigateur.
+   L'export JPEG reste dessiné au format plan. */
+const PLAN_MAX_ZOOM = 14, SAT_MAX_ZOOM = 19;
+const satLayer = L.tileLayer(
+  'https://data.geopf.fr/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0' +
+  '&LAYER=ORTHOIMAGERY.ORTHOPHOTOS&STYLE=normal&TILEMATRIXSET=PM&FORMAT=image/jpeg' +
+  '&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}',
+  {maxZoom:SAT_MAX_ZOOM, attribution:'Photographies aériennes : IGN'}
+);
+// Si les images ne se chargent pas (réseau filtrant, aperçu hors ligne…), on le signale
+// sur le bouton plutôt que de laisser un fond vide sans explication.
+let satErrors = 0;
+satLayer.on('tileerror', ()=>{
+  satErrors++;
+  if(satErrors === 4){
+    const b = document.querySelector('.basemap-toggle button[data-mode=satellite]');
+    if(b) b.title = "Images IGN injoignables depuis ce réseau ou cet aperçu";
+    const s = document.getElementById('geo-text');
+    if(s) s.textContent = "Vue satellite : images IGN injoignables depuis ce réseau.";
+  }
+});
+satLayer.on('tileload', ()=>{ satErrors = 0; });
+const DEP_STYLE_PLAN = {weight:0.7, color:'#C9BFA6', opacity:0.9};
+const DEP_STYLE_SAT  = {weight:0.8, color:'#FFFFFF', opacity:0.45};
+let basemap = 'plan';
+
+function setBasemap(mode, persist){
+  basemap = mode === 'satellite' ? 'satellite' : 'plan';
+  const sat = basemap === 'satellite';
+  if(sat){
+    if(!map.hasLayer(satLayer)) satLayer.addTo(map);
+    map.setMaxZoom(SAT_MAX_ZOOM);
+  } else {
+    if(map.hasLayer(satLayer)) map.removeLayer(satLayer);
+    map.setMaxZoom(PLAN_MAX_ZOOM); // ramène au zoom 14 si l'on était plus près
+  }
+  depLayer.setStyle(sat ? DEP_STYLE_SAT : DEP_STYLE_PLAN);
+  document.getElementById('map-wrap').classList.toggle('sat', sat);
+  document.querySelectorAll('.basemap-toggle button').forEach(b=>{
+    b.classList.toggle('active', b.dataset.mode === basemap);
+  });
+  if(persist !== false) setCache('basemap', basemap);
+}
+
+const BasemapControl = L.Control.extend({
+  options:{position:'bottomright'},
+  onAdd(){
+    const el = L.DomUtil.create('div', 'basemap-toggle');
+    el.innerHTML = `
+      <button type="button" data-mode="plan" class="active" title="Fond stylisé, sans détail superflu">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="1 6 8 3 16 6 23 3 23 18 16 21 8 18 1 21 1 6"/><line x1="8" y1="3" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="21"/></svg>
+        Plan
+      </button>
+      <button type="button" data-mode="satellite" title="Imagerie aérienne — l'export JPEG reste au format plan">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 014 10 15.3 15.3 0 01-4 10 15.3 15.3 0 01-4-10 15.3 15.3 0 014-10z"/></svg>
+        Satellite
+      </button>`;
+    L.DomEvent.disableClickPropagation(el);
+    L.DomEvent.disableScrollPropagation(el);
+    el.querySelectorAll('button').forEach(b=>{ b.onclick = ()=> setBasemap(b.dataset.mode); });
+    return el;
+  }
+});
+new BasemapControl().addTo(map);
 
 const markerLayer = L.layerGroup().addTo(map);
 const markersByKey = {}; // projet name -> {marker, latlng, precise:boolean}
@@ -1544,6 +1633,9 @@ document.getElementById('btn-export').onclick = async ()=>{
 const DEFAULT_SYNC_URL = "https://gist.githubusercontent.com/SolalDIMEO/df4e979a060d5bb9e232627deaaea35d/raw/data.json";
 
 async function boot(){
+  const savedBasemap = await getCache('basemap');
+  if(savedBasemap === 'satellite') setBasemap('satellite', false);
+
   buildStatutList();
   buildTypeList();
   buildCommercialSelect();
