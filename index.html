@@ -86,6 +86,14 @@ html,body{margin:0;height:100%;background:var(--ink);color:var(--text);font-fami
 }
 .chip:hover{background:rgba(255,255,255,.04);}
 .chip.off{opacity:.35;}
+
+/* Sections de la barre latérale repliées quand leur couche est désactivée (Portefeuille) */
+.layer-section-title{font-size:10.5px;color:var(--text-dim);margin:0 0 4px;font-family:'IBM Plex Mono',monospace;}
+.layer-section[data-layer="prospect"] .layer-section-title{margin-top:10px;}
+#statut-list.only-prospect .layer-section[data-layer="prospect"] .layer-section-title{margin-top:0;}
+.layer-section.collapsed, #block-statut.collapsed, #block-type.collapsed{display:none;}
+.layer-section, #block-statut, #block-type{animation:sectionIn .2s ease;}
+@keyframes sectionIn{from{opacity:0;transform:translateY(-4px);}to{opacity:1;transform:none;}}
 .chip .swatch{width:11px;height:11px;border-radius:50%;flex-shrink:0;box-shadow:0 0 0 2px rgba(255,255,255,.06);}
 .chip .sq{border-radius:2px;}
 .chip .diamond{border-radius:2px;transform:rotate(45deg);}
@@ -817,10 +825,21 @@ function buildStatutList(){
   const box = document.getElementById('statut-list');
   box.innerHTML = "";
 
+  // Chaque couche a sa propre section, masquée quand la couche est désactivée
+  // dans « Portefeuille » (voir updateSidebarSections).
+  const secSuivi = document.createElement('div');
+  secSuivi.className = "layer-section";
+  secSuivi.dataset.layer = "suivi";
+  box.appendChild(secSuivi);
+  const secProspect = document.createElement('div');
+  secProspect.className = "layer-section";
+  secProspect.dataset.layer = "prospect";
+  box.appendChild(secProspect);
+
   const h1 = document.createElement('div');
-  h1.style.cssText="font-size:10.5px;color:var(--text-dim);margin:0 0 4px;font-family:'IBM Plex Mono',monospace;";
+  h1.className = "layer-section-title";
   h1.textContent = "Projets en cours";
-  box.appendChild(h1);
+  secSuivi.appendChild(h1);
   GROUP_ORDER.forEach(group=>{
     const key = "S::"+group;
     const count = RAW.suivi.filter(d=>statutGroup(d.statut)===group).length;
@@ -832,13 +851,13 @@ function buildStatutList(){
       chip.classList.toggle('off', !state.statutGroups.has(key));
       refreshMarkers();
     };
-    box.appendChild(chip);
+    secSuivi.appendChild(chip);
   });
 
   const h2 = document.createElement('div');
-  h2.style.cssText="font-size:10.5px;color:var(--text-dim);margin:10px 0 4px;font-family:'IBM Plex Mono',monospace;";
+  h2.className = "layer-section-title";
   h2.textContent = "Prospects";
-  box.appendChild(h2);
+  secProspect.appendChild(h2);
   allStatutsProspect.forEach(statut=>{
     const sty = PROSPECT_STYLE[statut] || PROSPECT_STYLE[""];
     const key = "P::"+statut;
@@ -851,8 +870,26 @@ function buildStatutList(){
       chip.classList.toggle('off', !state.statutsProspect.has(key));
       refreshMarkers();
     };
-    box.appendChild(chip);
+    secProspect.appendChild(chip);
   });
+  updateSidebarSections();
+}
+
+/* Masque dans la barre latérale ce qui ne concerne pas les couches affichées :
+   - « Prospects » désactivé → les statuts prospects (R1 fait, R1 prévu, KO…) disparaissent ;
+   - « Projets en cours » désactivé → leurs statuts et le bloc « Type d'installation » disparaissent
+     (les types ne concernent que les projets en cours) ;
+   - les deux désactivés → le bloc « Statut » entier disparaît.
+   Les filtres masqués gardent leur réglage et le retrouvent quand la couche revient. */
+function updateSidebarSections(){
+  const on = state.layers;
+  document.querySelectorAll('#statut-list .layer-section').forEach(sec=>{
+    sec.classList.toggle('collapsed', !on[sec.dataset.layer]);
+  });
+  // Pas d'espacement en tête de la section prospects quand elle se retrouve seule
+  document.getElementById('statut-list').classList.toggle('only-prospect', !on.suivi && on.prospect);
+  document.getElementById('block-statut').classList.toggle('collapsed', !on.suivi && !on.prospect);
+  document.getElementById('block-type').classList.toggle('collapsed', !on.suivi);
 }
 function buildTypeList(){
   const box = document.getElementById('type-list');
@@ -940,6 +977,7 @@ document.querySelectorAll('.layer-btn').forEach(btn=>{
     const l = btn.dataset.layer;
     state.layers[l] = !state.layers[l];
     btn.classList.toggle('active', state.layers[l]);
+    updateSidebarSections();
     refreshMarkers();
   };
 });
